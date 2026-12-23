@@ -127,6 +127,12 @@ export const APP_PROMPTS: AppPrompts = {
     'use the app',
     'get the app',
     'download the app',
+    // Browser nags that the app does not have.
+    'benachrichtigungen aktivieren',
+    'turn on notifications',
+    'zum home-bildschirm',
+    'zum startbildschirm',
+    'to your home screen',
   ],
   dismiss: [
     'nicht jetzt',
@@ -242,7 +248,18 @@ export type GuardConfig = {
    * status bar (`top`) and behind Focus's tab bar (`bottom`); their
    * controls are moved out of the way. null = off.
    */
-  reelInsets: { top: number; bottom: number } | null;
+  reelInsets: ReelInsets | null;
+};
+
+export type ReelInsets = {
+  /** Status bar. */
+  top: number;
+  /** Tab bar, including the home indicator. */
+  bottom: number;
+  /** Home indicator alone (chats have no tab bar). */
+  safeBottom: number;
+  /** The whole screen. */
+  height: number;
 };
 
 export function buildGuardConfig(
@@ -250,8 +267,8 @@ export function buildGuardConfig(
   grayscale = false,
   /** The signed-in profile: Focus shows the app's header there. */
   ownProfilePath: string | null = null,
-  /** Status bar and tab bar height, for full-screen Reels. */
-  reelInsets: { top: number; bottom: number } | null = null,
+  /** Status bar, tab bar and screen height, for full-screen Reels. */
+  reelInsets: ReelInsets | null = null,
 ): GuardConfig {
   const policy = policyFor(controls);
   const hidden: string[] = [];
@@ -546,8 +563,11 @@ const GUARD_SOURCE = String.raw`
   var ownProfilePath = null;
   var ROUTE_ATTR = 'data-focus-route';
   var HIDDEN_ATTR = 'data-focus-hidden';
-  var SCAN_ATTR = 'data-focus-scan';
-  var MAX_SCANS = 5;
+  // Elements that may still be filling up are looked at again a few
+  // times, spaced out (not all within the first half second).
+  var MAX_SCANS = 8;
+  var SCAN_GAP_MS = 350;
+  var scanned = new WeakMap();
   var lastRedirectAt = 0;
   var BACK_ATTR = 'data-focus-hide-back';
   var PIN_ATTR = 'data-focus-pin-pending';
@@ -556,7 +576,7 @@ const GUARD_SOURCE = String.raw`
   var OVERLAY_HEAD_ATTR = 'data-focus-overlay-head';
   var PROFILE_ID = 'focus-profile-top';
   var OWN_PROFILE_ATTR = 'data-focus-own-profile';
-  var REEL_PATH = /^\/reels?\/([A-Za-z0-9_-]+)\/?$/i;
+  var REEL_PATH = /^\/reels?\/([A-Za-z0-9_-]+)\/?(?:comments\/?|liked_by\/?)?$/i;
   var PROFILE_ANY_PATH = /^\/([A-Za-z0-9._]{1,30})\/(?:(?:tagged|reels|saved|reposts)\/)?$/i;
   var PROFILE_TABS_ATTR = 'data-focus-profile-tabs';
   var TAB_ACTIVE_ATTR = 'data-focus-tab-active';
@@ -567,21 +587,33 @@ const GUARD_SOURCE = String.raw`
   var PROMPT_STATE_ATTR = 'data-focus-prompt';
   var UNLOCK_ATTR = 'data-focus-unlock';
   var DISMISS_WAIT_MS = 1200;
-  var REEL_PAGE = /^\/reels?\//i;
+  // The Reel viewer itself, not pages below it (comments, likes).
+  var REEL_PAGE = /^\/reels?\/(?:[A-Za-z0-9_-]+\/?)?$/i;
   var REEL_ATTR = 'data-focus-reel';
   var REEL_TOP_ATTR = 'data-focus-reel-top';
   var REEL_LIFT_ATTR = 'data-focus-reel-lift';
-  var REEL_DONE_ATTR = 'data-focus-reel-done';
-  var REEL_SCANS_ATTR = 'data-focus-reel-scans';
-  var REEL_GIVE_UP_MS = 2500;
-  var reelSince = 0;
-  var reelReported = null;
+  var REEL_GIVE_UP_MS = 2000;
+  var SHEET_ATTR = 'data-focus-sheet';
+  var STORY_PATH = /^\/stories\//i;
+  // A video this tall is a full-screen viewer; feed videos are at most
+  // about 60 % of the screen.
+  var VIEWER_MIN = 0.72;
+  var reelItems = new WeakMap();
+  var reelVideoSince = 0;
+  var reelMode = null;
+  var reelGap = null;
+  var reelHeaderAt = 0;
+  var viewing = false;
+  var sheetOpen = false;
+  var swipeGuarded = false;
+  var swipeStart = null;
+  var frozen = new WeakMap();
   var profile = null;
   var profileFor = null;
   var profileTriedAt = 0;
   var OVERLAY_HOST_ATTR = 'data-focus-overlay-host';
+  var OVERLAY_MEDIA_ATTR = 'data-focus-overlay-media';
   var OVERLAY_DONE_ATTR = 'data-focus-overlay';
-  var OVERLAY_SCAN_ATTR = 'data-focus-overlay-scan';
   var PIN_HIDE_ATTR = 'data-focus-pin-hide';
   var lastPinClick = 0;
   var PTR_ID = 'focus-ptr';
@@ -622,6 +654,144 @@ const GUARD_SOURCE = String.raw`
     } catch (e) {}
   }
 
+  // Whether to look at an element (again): a few times, spaced out.
+  function due(kind, el) {
+    var seen = scanned.get(el);
+    if (!seen) {
+      seen = {};
+      scanned.set(el, seen);
+    }
+    var now = Date.now();
+    var entry = seen[kind] || (seen[kind] = { n: 0, at: 0 });
+    if (entry.n >= MAX_SCANS || (entry.n > 0 && now - entry.at < SCAN_GAP_MS)) {
+      return false;
+    }
+    entry.n++;
+    entry.at = now;
+    return true;
+  }
+
+  // ---- ads and suggestions: removed before Instagram draws them ------
+  //
+  // Instagram's feed is a virtual list: it measures every post and keeps
+  // the total as padding. Hiding a post afterwards makes it recalculate,
+  // and the feed jumps. So the posts are taken out of the data instead,
+  // while the page parses it; they never exist for the list.
+
+  var FEED_KEY = 'xdt_api__v1__feed__timeline__connection';
+  var kept = {};
+
+  function unwantedKind(node) {
+    if (!node || typeof node !== 'object') {
+      return null;
+    }
+    var media = node.media || {};
+    if (
+      config.sponsoredLabels.length &&
+      (node.ad || media.ad_id || media.is_sponsored === true || media.product_type === 'ad')
+    ) {
+      return 'sponsored';
+    }
+    if (config.suggestedLabels.length && (node.suggested_users || node.explore_story)) {
+      return 'suggested';
+    }
+    return null;
+  }
+
+  function pruneEdges(edges) {
+    var rest = [];
+    var spare = null;
+    var hidden = [];
+    for (var i = 0; i < edges.length; i++) {
+      var kind = unwantedKind(edges[i] && edges[i].node);
+      if (!kind) {
+        rest.push(edges[i]);
+      } else {
+        hidden.push(kind);
+        if (kind === 'suggested' && edges[i].node.explore_story) {
+          spare = edges[i];
+        }
+      }
+    }
+    if (!rest.length && hidden.length) {
+      // Never hand over an empty page: the list would stop loading.
+      if (!spare) {
+        return edges;
+      }
+      var story = spare.node.explore_story;
+      var code = (story.media && story.media.code) || (spare.node.media && spare.node.media.code);
+      if (code) {
+        kept[code] = true;
+      }
+      rest.push(spare);
+      hidden.splice(hidden.indexOf('suggested'), 1);
+    }
+    for (var j = 0; j < hidden.length; j++) {
+      post({ type: 'CONTENT_HIDDEN', kind: hidden[j] });
+    }
+    return rest;
+  }
+
+  function pruneData(data, depth) {
+    if (!data || typeof data !== 'object' || depth > 24) {
+      return;
+    }
+    if (Array.isArray(data)) {
+      for (var i = 0; i < data.length; i++) {
+        pruneData(data[i], depth + 1);
+      }
+      return;
+    }
+    var feed = data[FEED_KEY];
+    if (feed && Array.isArray(feed.edges)) {
+      feed.edges = pruneEdges(feed.edges);
+    }
+    if (config.sponsoredLabels.length) {
+      var stories = data.xdt_injected_story_units;
+      if (stories && Array.isArray(stories.ad_media_items)) {
+        stories.ad_media_items = [];
+      }
+      if (data.xdt_injected_reels_units) {
+        delete data.xdt_injected_reels_units;
+      }
+    }
+    for (var key in data) {
+      if (key !== FEED_KEY && data[key] && typeof data[key] === 'object') {
+        pruneData(data[key], depth + 1);
+      }
+    }
+  }
+
+  function hookData() {
+    if (config.service !== 'instagram') {
+      return;
+    }
+    var parse = JSON.parse;
+    JSON.parse = function (text) {
+      var data = parse.apply(this, arguments);
+      if (
+        typeof text === 'string' &&
+        (text.indexOf(FEED_KEY) !== -1 || text.indexOf('xdt_injected_') !== -1)
+      ) {
+        try {
+          pruneData(data, 0);
+        } catch (e) {}
+      }
+      return data;
+    };
+    if (w.Response && w.Response.prototype && w.Response.prototype.json) {
+      var json = w.Response.prototype.json;
+      w.Response.prototype.json = function () {
+        return json.apply(this, arguments).then(function (data) {
+          try {
+            pruneData(data, 0);
+          } catch (e) {}
+          return data;
+        });
+      };
+    }
+  }
+
   function isGuardedHost() {
     return config.guardedHosts.indexOf(location.hostname) !== -1;
   }
@@ -655,7 +825,26 @@ const GUARD_SOURCE = String.raw`
     if (config.hiddenSelectors.length) {
       css += config.hiddenSelectors.join(',') + '{display:none!important;}';
     }
-    css += '[' + HIDDEN_ATTR + ']{display:none!important;}';
+    if (config.service === 'instagram') {
+      // Fallback for posts that slipped through: blanked in place. Their
+      // height must not change, or the feed jumps (see hookData).
+      var H = '[' + HIDDEN_ATTR + ']';
+      css +=
+        H + '{visibility:hidden!important;position:relative!important;pointer-events:none!important;}' +
+        H + ' *{visibility:hidden!important;}' +
+        H + '::after{content:"Werbung ausgeblendet";visibility:visible;position:absolute;left:0;right:0;top:50%;' +
+        'text-align:center;color:#8e8e8e;font:13px -apple-system,system-ui,sans-serif;}' +
+        '[' + HIDDEN_ATTR + '="suggested"]::after{content:"Vorschlag ausgeblendet";}';
+      // What gives a web page away on a phone: grey tap flashes, link and
+      // image menus, text selection on buttons, double-tap zoom.
+      css +=
+        '*{-webkit-tap-highlight-color:transparent!important;}' +
+        'html{-webkit-text-size-adjust:100%;touch-action:manipulation;}' +
+        'a,button,[role="button"],[role="tab"],[role="link"],img,video,svg,nav,header{' +
+        '-webkit-touch-callout:none!important;-webkit-user-select:none!important;user-select:none!important;}';
+    } else {
+      css += '[' + HIDDEN_ATTR + ']{display:none!important;}';
+    }
     css +=
       '#' + PTR_ID + '{position:fixed;left:50%;width:28px;height:28px;margin-left:-14px;' +
       'z-index:2147483646;pointer-events:none;opacity:0;}' +
@@ -718,16 +907,25 @@ const GUARD_SOURCE = String.raw`
       css +=
         'html[' + REEL_ATTR + '],html[' + REEL_ATTR + '] body{background:#000!important;}' +
         'html[' + REEL_ATTR + '] [' + REEL_TOP_ATTR + ']{translate:0 var(--focus-reel-top,0px)!important;}' +
-        'html[' + REEL_ATTR + '] [' + REEL_LIFT_ATTR + ']{translate:0 calc(-1 * var(--focus-reel-lift,0px))!important;}';
+        'html[' + REEL_ATTR + '] [' + REEL_LIFT_ATTR + ']{translate:0 calc(-1 * var(--focus-reel-lift,0px))!important;}' +
+        // The page may be a little taller than the screen (see layoutReel):
+        // sheets still end at the screen's edge.
+        'html[' + REEL_ATTR + '] [' + SHEET_ATTR + ']{bottom:var(--focus-reel-gap,0px)!important;' +
+        'max-height:calc(100% - var(--focus-reel-gap,0px))!important;}';
     }
     if (config.singleReel) {
       css +=
-        'html[' + SINGLE_REEL_ATTR + '] [' + REEL_LOCK_ATTR + ']{overflow:hidden!important;' +
+        'html[' + SINGLE_REEL_ATTR + '] [' + REEL_LOCK_ATTR + '],' +
+        'html[' + SINGLE_REEL_ATTR + '][' + REEL_LOCK_ATTR + ']{overflow:hidden!important;' +
         'overscroll-behavior:none!important;scroll-snap-type:none!important;touch-action:pan-x!important;}';
     }
     if (config.overlayVideoHeaders) {
       css +=
-        '[' + OVERLAY_HOST_ATTR + ']{position:relative!important;}' +
+        // The video takes over the author row's height (scaled to fill it),
+        // so the post stays exactly as tall as Instagram measured it.
+        '[' + OVERLAY_HOST_ATTR + ']{position:relative!important;overflow:hidden!important;}' +
+        '[' + OVERLAY_MEDIA_ATTR + ']{margin-bottom:var(--focus-head)!important;' +
+        'transform:scale(var(--focus-fill))!important;transform-origin:100% 0!important;}' +
         '[' + OVERLAY_HEAD_ATTR + ']{position:absolute!important;top:0;left:0;right:0;z-index:5;' +
         'background:linear-gradient(rgba(0,0,0,.35),rgba(0,0,0,0))!important;' +
         'text-shadow:0 1px 2px rgba(0,0,0,.45);}' +
@@ -1222,9 +1420,6 @@ const GUARD_SOURCE = String.raw`
     }
   }
 
-  // Feed videos, like the app: the author row lies transparent over the
-  // top of the video instead of above it. Found by layout (the element
-  // right above the video's container), never by text.
   // ---- your profile, like the app ----------------------------------
 
   function compactCount(n) {
@@ -1288,6 +1483,11 @@ const GUARD_SOURCE = String.raw`
     return node;
   }
 
+  function openPath(path, event) {
+    stop(event);
+    navigate(path);
+  }
+
   function buildProfileTop(own) {
     var top = el('div');
     top.id = PROFILE_ID;
@@ -1310,12 +1510,16 @@ const GUARD_SOURCE = String.raw`
     right.appendChild(el('div', 'fp-name', profile.name));
     var stats = el('div', 'fp-stats');
     var pairs = [
-      [profile.posts, 'Beiträge'],
-      [profile.followers, 'Follower'],
-      [profile.following, 'Gefolgt']
+      [profile.posts, 'Beiträge', ''],
+      [profile.followers, 'Follower', 'followers/'],
+      [profile.following, 'Gefolgt', 'following/']
     ];
     for (var i = 0; i < pairs.length; i++) {
       var stat = el('div', 'fp-stat');
+      if (pairs[i][2]) {
+        stat.setAttribute('role', 'button');
+        stat.addEventListener('click', openPath.bind(null, own + pairs[i][2]));
+      }
       stat.appendChild(el('b', '', compactCount(pairs[i][0])));
       stat.appendChild(el('span', '', pairs[i][1]));
       stats.appendChild(stat);
@@ -1437,36 +1641,27 @@ const GUARD_SOURCE = String.raw`
     }
   }
 
-  // Focus changes posts (hides an ad, lays a video's author row onto the
-  // video) as they load, often above where you are. Without this the
-  // feed would jump: what you look at stays where it is.
-  function keepInPlace(el, change) {
-    var before = el.getBoundingClientRect();
-    change();
-    if (before.top >= 0 || before.height === 0) {
-      return;
-    }
-    var after = el.getBoundingClientRect();
-    var delta = after.height - before.height;
-    if (delta !== 0) {
-      w.scrollBy(0, delta);
-    }
-  }
-
+  // Feed videos, like the app: the author row lies transparent over the
+  // top of the video. Found by layout (the element right above the
+  // video's container), never by text. Only portrait videos, and never
+  // while the post is on screen: nothing moves under your eyes.
   function overlayVideoHeaders() {
     if (!config.overlayVideoHeaders) {
       return;
     }
+    var vh = w.innerHeight || 0;
     var articles = document.querySelectorAll('article:not([' + OVERLAY_DONE_ATTR + '])');
     for (var i = 0; i < articles.length; i++) {
       var article = articles[i];
-      var scans = Number(article.getAttribute(OVERLAY_SCAN_ATTR) || 0);
-      if (scans >= MAX_SCANS) {
+      var video = article.querySelector('video');
+      if (!video || article.querySelector('ul') || article.hasAttribute(HIDDEN_ATTR)) {
         continue;
       }
-      article.setAttribute(OVERLAY_SCAN_ATTR, String(scans + 1));
-      var video = article.querySelector('video');
-      if (!video) {
+      var place = article.getBoundingClientRect();
+      if (settlePath === null && place.bottom > 0 && place.top < vh) {
+        continue;
+      }
+      if (!due('overlay', article)) {
         continue;
       }
       var top = video.getBoundingClientRect().top;
@@ -1483,13 +1678,21 @@ const GUARD_SOURCE = String.raw`
         continue;
       }
       var box = head.getBoundingClientRect();
-      if (box.height < 36 || box.height > 90 || Math.abs(box.bottom - top) > 4) {
+      var size = media.getBoundingClientRect();
+      if (
+        box.height < 36 ||
+        box.height > 90 ||
+        Math.abs(box.bottom - top) > 4 ||
+        size.height < size.width * 1.1
+      ) {
         continue;
       }
-      keepInPlace(article, function () {
-        head.setAttribute(OVERLAY_HEAD_ATTR, '');
-        head.parentElement.setAttribute(OVERLAY_HOST_ATTR, '');
-      });
+      var host = head.parentElement;
+      host.style.setProperty('--focus-head', box.height + 'px');
+      host.style.setProperty('--focus-fill', String((size.height + box.height) / size.height));
+      host.setAttribute(OVERLAY_HOST_ATTR, '');
+      media.setAttribute(OVERLAY_MEDIA_ATTR, '');
+      head.setAttribute(OVERLAY_HEAD_ATTR, '');
       article.setAttribute(OVERLAY_DONE_ATTR, '');
     }
   }
@@ -1574,6 +1777,18 @@ const GUARD_SOURCE = String.raw`
   }
 
   function hasContent() {
+    // A Reel is ready once it is laid out, not before.
+    if (config.reelInsets && REEL_PAGE.test(location.pathname)) {
+      return reelMode !== null;
+    }
+    // Your profile: with its top in place, so nothing pops in afterwards.
+    if (
+      config.ownProfilePath &&
+      location.pathname.toLowerCase() === config.ownProfilePath.toLowerCase() &&
+      !document.getElementById(PROFILE_ID)
+    ) {
+      return false;
+    }
     return document.querySelector(config.contentSelector) !== null;
   }
 
@@ -1646,6 +1861,16 @@ const GUARD_SOURCE = String.raw`
     return false;
   }
 
+  // The one suggestion left in so that the feed keeps loading.
+  function isKept(article) {
+    for (var code in kept) {
+      if (article.querySelector('a[href*="/' + code + '/"]')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function filterPosts() {
     if (!config.sponsoredLabels.length && !config.suggestedLabels.length) {
       return;
@@ -1653,20 +1878,16 @@ const GUARD_SOURCE = String.raw`
     var articles = document.querySelectorAll('article:not([' + HIDDEN_ATTR + '])');
     for (var i = 0; i < articles.length; i++) {
       var article = articles[i];
-      var scans = Number(article.getAttribute(SCAN_ATTR) || 0);
-      if (scans >= MAX_SCANS) {
+      if (!due('labels', article) || isKept(article)) {
         continue;
       }
-      article.setAttribute(SCAN_ATTR, String(scans + 1));
       var kind = hasLabel(article, config.sponsoredLabels)
         ? 'sponsored'
         : hasLabel(article, config.suggestedLabels)
         ? 'suggested'
         : null;
       if (kind) {
-        keepInPlace(article, function () {
-          article.setAttribute(HIDDEN_ATTR, kind);
-        });
+        article.setAttribute(HIDDEN_ATTR, kind);
         post({ type: 'CONTENT_HIDDEN', kind: kind });
       }
     }
@@ -1682,10 +1903,7 @@ const GUARD_SOURCE = String.raw`
         hidden[i].removeAttribute(HIDDEN_ATTR);
       }
     }
-    var scanned = document.querySelectorAll('[' + SCAN_ATTR + ']');
-    for (var j = 0; j < scanned.length; j++) {
-      scanned[j].removeAttribute(SCAN_ATTR);
-    }
+    scanned = new WeakMap();
   }
 
   function redirectOnce(target, replace) {
@@ -1727,33 +1945,99 @@ const GUARD_SOURCE = String.raw`
     return match[1] === singleReelId ? null : 'sharedReel';
   }
 
-  // Stops the Reel viewer from scrolling to the next Reel at all: its
-  // scroller (the element around the video that scrolls vertically) is
-  // frozen. Taps, sound and the comments sheet keep working.
-  function lockReelScroller(on) {
+  // ---- Reels like the app ----------------------------------------------
+  //
+  // A viewer is a video that fills the screen: the Reels feed, a single
+  // Reel, and the window a Reel from a chat opens in (there the address
+  // stays the chat's, so only the video tells).
+  //
+  // The page fills the whole screen: the video runs under the status bar
+  // and behind the tab bar. What sits on top of a Reel (the "Für dich"
+  // header; name, caption, buttons and progress at the bottom) is found
+  // by layout – small overlays near the top or bottom of the Reel – and
+  // moved into view. If none can be found, the app is told, and it shows
+  // the Reel between status bar and tab bar instead.
+
+  function isScroller(el) {
+    if (el.hasAttribute(REEL_LOCK_ATTR)) {
+      return true;
+    }
+    var style = w.getComputedStyle(el);
+    return (
+      (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+      el.scrollHeight > el.clientHeight * 1.4
+    );
+  }
+
+  function scrollerOf(video) {
+    for (var el = video.parentElement; el && el !== document.body; el = el.parentElement) {
+      if (isScroller(el)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  // The full-screen video closest to the middle of the screen, if any.
+  function viewerVideo(path) {
+    if (config.service !== 'instagram' || STORY_PATH.test(path)) {
+      return null;
+    }
+    var vh = w.innerHeight || 0;
+    var vw = w.innerWidth || 0;
+    var videos = document.querySelectorAll('video');
+    var best = null;
+    var distance = Infinity;
+    for (var i = 0; i < videos.length; i++) {
+      var r = videos[i].getBoundingClientRect();
+      if (r.height < vh * VIEWER_MIN || r.width < vw * 0.7 || videos[i].closest('article')) {
+        continue;
+      }
+      var off = Math.abs((r.top + r.bottom) / 2 - vh / 2);
+      if (off < vh * 0.6 && off < distance) {
+        best = videos[i];
+        distance = off;
+      }
+    }
+    return best;
+  }
+
+  function reportViewing(on) {
+    if (viewing !== on) {
+      viewing = on;
+      post({ type: 'REEL_VIEW', open: on });
+    }
+  }
+
+  // Without a Reels window there is no way on to the next Reel: the
+  // viewer's scroller is frozen where it is, and vertical swipes do
+  // nothing. Taps, sound, scrubbing and the comments sheet keep working.
+  function lockReelScroller(on, video) {
     var root = document.documentElement;
     if (!root) {
       return;
     }
+    guardSwipes(on && !!video);
     if (!on) {
-      root.removeAttribute(SINGLE_REEL_ATTR);
-      root.removeAttribute(REEL_LOCK_ATTR);
+      if (root.hasAttribute(SINGLE_REEL_ATTR)) {
+        root.removeAttribute(SINGLE_REEL_ATTR);
+        root.removeAttribute(REEL_LOCK_ATTR);
+        var locked = document.querySelectorAll('[' + REEL_LOCK_ATTR + ']');
+        for (var i = 0; i < locked.length; i++) {
+          locked[i].removeAttribute(REEL_LOCK_ATTR);
+        }
+      }
       return;
     }
     root.setAttribute(SINGLE_REEL_ATTR, '');
-    var video = document.querySelector('video');
-    for (var el = video && video.parentElement; el && el !== root; el = el.parentElement) {
-      if (el.hasAttribute(REEL_LOCK_ATTR)) {
-        return;
-      }
-      var style = w.getComputedStyle(el);
-      if (
-        (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
-        el.scrollHeight > el.clientHeight * 1.4
-      ) {
-        el.setAttribute(REEL_LOCK_ATTR, '');
-        return;
-      }
+    var first = video || document.querySelector('video');
+    if (!first) {
+      return;
+    }
+    var scroller = scrollerOf(first);
+    if (scroller) {
+      freeze(scroller);
+      return;
     }
     var page = document.scrollingElement;
     if (
@@ -1765,21 +2049,52 @@ const GUARD_SOURCE = String.raw`
     }
   }
 
-  // ---- Reels like the app ----------------------------------------------
-  //
-  // The page fills the whole screen: the video runs under the status bar
-  // and behind the tab bar. What sits on top of a Reel (the "Für dich"
-  // header; name, caption, buttons and progress at the bottom) is found
-  // by layout – small overlays near the top or bottom of the Reel – and
-  // moved into view. If none can be found, the app is told, and it shows
-  // the Reel between status bar and tab bar instead.
+  function freeze(el) {
+    if (el.hasAttribute(REEL_LOCK_ATTR)) {
+      return;
+    }
+    el.setAttribute(REEL_LOCK_ATTR, '');
+    var known = frozen.has(el);
+    frozen.set(el, el.scrollTop);
+    if (!known) {
+      el.addEventListener('scroll', function () {
+        if (el.hasAttribute(REEL_LOCK_ATTR) && el.scrollTop !== frozen.get(el)) {
+          el.scrollTop = frozen.get(el);
+        }
+      });
+    }
+  }
 
-  function isScroller(el) {
-    var style = w.getComputedStyle(el);
-    return (
-      (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
-      el.scrollHeight > el.clientHeight * 1.4
-    );
+  function onGuardedTouchStart(event) {
+    var t = event.touches && event.touches[0];
+    swipeStart = t ? { x: t.clientX, y: t.clientY } : null;
+  }
+
+  function onGuardedTouchMove(event) {
+    var t = event.touches && event.touches[0];
+    var sheet = event.target && event.target.closest ? event.target.closest('[role="dialog"]') : null;
+    if (!t || !swipeStart || (sheet && !sheet.querySelector('video'))) {
+      return;
+    }
+    if (Math.abs(t.clientY - swipeStart.y) <= Math.abs(t.clientX - swipeStart.x)) {
+      return;
+    }
+    if (event.cancelable) {
+      event.preventDefault();
+    }
+    event.stopPropagation();
+  }
+
+  // Only attached while a locked viewer is open: listeners that may
+  // cancel a touch would slow down scrolling everywhere else.
+  function guardSwipes(on) {
+    if (on === swipeGuarded) {
+      return;
+    }
+    swipeGuarded = on;
+    var method = on ? 'addEventListener' : 'removeEventListener';
+    w[method]('touchstart', onGuardedTouchStart, { capture: true, passive: true });
+    w[method]('touchmove', onGuardedTouchMove, { capture: true, passive: false });
   }
 
   // The Reel around a video: its largest ancestor inside the scroller.
@@ -1803,10 +2118,19 @@ const GUARD_SOURCE = String.raw`
     return false;
   }
 
+  // A shade behind the controls belongs to the video, not to them.
+  function isShade(el, style) {
+    return (
+      !el.childElementCount &&
+      !(el.textContent || '').trim() &&
+      /gradient/.test(style.backgroundImage || '')
+    );
+  }
+
   // Marks the overlays of one Reel; returns how many sit at the bottom.
   function markReelOverlays(item, video) {
     var box = item.getBoundingClientRect();
-    var limit = w.innerHeight * 0.5;
+    var limit = w.innerHeight * 0.55;
     var nodes = item.querySelectorAll('*');
     var bottom = 0;
     for (var i = 0; i < nodes.length && i < 500; i++) {
@@ -1819,11 +2143,11 @@ const GUARD_SOURCE = String.raw`
         continue;
       }
       var r = el.getBoundingClientRect();
-      if (!r.height || r.height > limit) {
+      if (!r.height || r.height > limit || r.top < box.top - 8 || r.bottom > box.bottom + 8) {
         continue;
       }
-      var position = w.getComputedStyle(el).position;
-      var overlay = position === 'absolute' || position === 'fixed';
+      var style = w.getComputedStyle(el);
+      var overlay = style.position === 'absolute' || style.position === 'fixed';
       if (!overlay && el.parentElement && el.parentElement !== item) {
         // A child of a full-size layer laid over the video.
         var layer = el.parentElement;
@@ -1833,7 +2157,7 @@ const GUARD_SOURCE = String.raw`
           !layer.contains(video) &&
           w.getComputedStyle(layer).position === 'absolute';
       }
-      if (!overlay) {
+      if (!overlay || isShade(el, style)) {
         continue;
       }
       if (box.bottom - r.bottom < 170) {
@@ -1848,11 +2172,13 @@ const GUARD_SOURCE = String.raw`
 
   // A header fixed at the top of the viewer, outside the Reels.
   function markReelHeader() {
-    var xs = [0.2, 0.5];
+    if (!document.elementsFromPoint || Date.now() - reelHeaderAt < 400) {
+      return;
+    }
+    reelHeaderAt = Date.now();
+    var xs = [0.1, 0.5, 0.9];
     for (var i = 0; i < xs.length; i++) {
-      var hits = document.elementsFromPoint
-        ? document.elementsFromPoint(w.innerWidth * xs[i], 24)
-        : [];
+      var hits = document.elementsFromPoint(w.innerWidth * xs[i], 24);
       for (var j = 0; j < hits.length; j++) {
         var el = hits[j];
         if (el.tagName === 'VIDEO' || el === document.body || el === document.documentElement) {
@@ -1864,7 +2190,11 @@ const GUARD_SOURCE = String.raw`
           }
           var position = w.getComputedStyle(up).position;
           var r = up.getBoundingClientRect();
-          if ((position === 'fixed' || position === 'absolute') && r.height < 120 && !up.querySelector('video')) {
+          if (
+            (position === 'fixed' || position === 'absolute' || position === 'sticky') &&
+            r.height < 120 &&
+            !up.querySelector('video')
+          ) {
             up.setAttribute(REEL_TOP_ATTR, '');
             break;
           }
@@ -1873,14 +2203,16 @@ const GUARD_SOURCE = String.raw`
     }
   }
 
-  function reportReel(ok) {
-    if (reelReported !== ok) {
-      reelReported = ok;
-      post({ type: 'REEL_LAYOUT', ok: ok });
+  function reportReel(mode) {
+    var gap = mode === 'full' ? reelGap || 0 : 0;
+    var state = mode + ':' + gap;
+    if (reelMode !== state) {
+      reelMode = state;
+      post({ type: 'REEL_LAYOUT', mode: mode, gap: gap });
     }
   }
 
-  function layoutReel(on) {
+  function layoutReel(on, video) {
     var root = document.documentElement;
     if (!root) {
       return;
@@ -1889,57 +2221,115 @@ const GUARD_SOURCE = String.raw`
       if (root.hasAttribute(REEL_ATTR)) {
         root.removeAttribute(REEL_ATTR);
       }
-      reelSince = 0;
-      reelReported = null;
+      reelVideoSince = 0;
+      reelMode = null;
+      reelGap = null;
       return;
     }
-    if (!root.hasAttribute(REEL_ATTR)) {
-      root.setAttribute(REEL_ATTR, '');
-      reelSince = Date.now();
-    }
-    var videos = document.querySelectorAll('video');
-    if (!videos.length) {
-      return;
-    }
-    var vh = w.innerHeight;
     var insets = config.reelInsets;
-    var best = null;
-    var bestSeen = 0;
-    var anyBottom = false;
-    for (var i = 0; i < videos.length && i < 8; i++) {
-      var video = videos[i];
-      var item = reelItemOf(video);
-      var scans = Number(item.getAttribute(REEL_SCANS_ATTR) || 0);
-      if (!item.hasAttribute(REEL_DONE_ATTR) && scans < MAX_SCANS) {
-        item.setAttribute(REEL_SCANS_ATTR, String(scans + 1));
-        if (markReelOverlays(item, video) > 0) {
-          item.setAttribute(REEL_DONE_ATTR, '');
+    var vh = w.innerHeight;
+    var screen = insets.height || vh;
+    // A landscape Reel is not tall itself, but the Reel around it is.
+    var best = video ? reelItemOf(video) : null;
+    var videos = document.querySelectorAll('video');
+    var items = [];
+    for (var i = 0; i < videos.length && items.length < 8; i++) {
+      if (videos[i].closest('article')) {
+        continue;
+      }
+      var item = reelItemOf(videos[i]);
+      var r = item.getBoundingClientRect();
+      if (r.height < vh * 0.6) {
+        continue;
+      }
+      items.push(item);
+      if (!best && Math.abs((r.top + r.bottom) / 2 - vh / 2) < vh * 0.6) {
+        best = item;
+      }
+      if (due('reel', item)) {
+        if (markReelOverlays(item, videos[i]) > 0) {
+          reelItems.set(item, true);
         }
       }
-      if (item.hasAttribute(REEL_DONE_ATTR)) {
-        anyBottom = true;
-      }
-      var r = item.getBoundingClientRect();
-      var seen = Math.min(r.bottom, vh) - Math.max(r.top, 0);
-      if (seen > bestSeen) {
-        bestSeen = seen;
-        best = r;
-      }
     }
+    if (videos.length && !reelVideoSince) {
+      reelVideoSince = Date.now();
+    }
+    var waited = reelVideoSince && Date.now() - reelVideoSince > REEL_GIVE_UP_MS;
+    if (!best) {
+      // Not a viewer: a Reel shown as an ordinary post page.
+      if (waited) {
+        root.removeAttribute(REEL_ATTR);
+        reportReel('page');
+      }
+      return;
+    }
+    root.setAttribute(REEL_ATTR, '');
     markReelHeader();
-    if (best) {
-      var lift = Math.max(0, Math.min(best.bottom, vh) - (vh - insets.bottom));
-      var top = Math.max(0, insets.top - Math.max(best.top, 0));
-      root.style.setProperty('--focus-reel-lift', Math.round(lift) + 'px');
-      root.style.setProperty('--focus-reel-top', Math.round(top) + 'px');
+
+    // Everything is measured against the resting position, not where a
+    // Reel happens to be while you swipe.
+    var box = best.getBoundingClientRect();
+    var scroller = scrollerOf(video || best.querySelector('video') || best);
+    var viewTop = scroller ? scroller.getBoundingClientRect().top : Math.max(0, box.top);
+    var viewBottom = viewTop + box.height;
+    // Instagram keeps a strip free for its own tab bar. The page is made
+    // that much taller than the screen, so the video fills it.
+    if (reelGap === null && vh >= screen - 2) {
+      var strip = Math.round(vh - viewBottom);
+      reelGap = strip >= 4 && strip <= 120 ? strip : 0;
     }
-    if (anyBottom) {
-      reportReel(true);
-    } else if (Date.now() - reelSince > REEL_GIVE_UP_MS) {
-      reportReel(false);
+    var bar = /^\/direct\//i.test(location.pathname) ? insets.safeBottom : insets.bottom;
+    var lift = Math.max(0, Math.round(viewBottom - (screen - bar)));
+    var top = Math.max(0, Math.round(insets.top - viewTop));
+    root.style.setProperty('--focus-reel-lift', lift + 'px');
+    root.style.setProperty('--focus-reel-top', top + 'px');
+    root.style.setProperty('--focus-reel-gap', (reelGap || 0) + 'px');
+
+    if (reelItems.get(best)) {
+      reportReel('full');
+    } else if (waited && reelMode === null) {
+      reportReel('fit');
     }
   }
 
+  // ---- sheets and dialogs --------------------------------------------
+  //
+  // Comments, share and "…" sheets cover the app's tab bar; the floating
+  // bar steps aside while one is open.
+  function reportSheet(viewer) {
+    var vh = w.innerHeight || 0;
+    var dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"]');
+    var open = false;
+    for (var i = 0; i < dialogs.length; i++) {
+      var dialog = dialogs[i];
+      // Not a hidden prompt, nor the window a Reel itself opened in.
+      if (dialog.closest('[' + APP_PROMPT_ATTR + ']') || (viewer && dialog.contains(viewer))) {
+        continue;
+      }
+      var layer = overlayOf(dialog);
+      var r = layer.getBoundingClientRect();
+      var style = w.getComputedStyle(dialog);
+      if (
+        r.height < 60 ||
+        r.width < (w.innerWidth || 0) * 0.5 ||
+        r.bottom < vh * 0.9 ||
+        r.top > vh - 40 ||
+        style.visibility === 'hidden' ||
+        style.opacity === '0'
+      ) {
+        continue;
+      }
+      layer.setAttribute(SHEET_ATTR, '');
+      open = true;
+    }
+    if (open !== sheetOpen) {
+      sheetOpen = open;
+      post({ type: 'SHEET', open: open });
+    }
+  }
+
+  // ---- "open the app" prompts ---------------------------------------
   // ---- "open the app" prompts ---------------------------------------
 
   function normText(node) {
@@ -2058,7 +2448,7 @@ const GUARD_SOURCE = String.raw`
     );
     for (var j = 0; j < buttons.length; j++) {
       var button = buttons[j];
-      if (button.childElementCount > 6) {
+      if (button.childElementCount > 6 || !due('prompt', button)) {
         continue;
       }
       var label = normText(button);
@@ -2107,10 +2497,12 @@ const GUARD_SOURCE = String.raw`
     }
     var reason = reelReason(path, reasonFor(path));
     if (config.service === 'instagram') {
-      lockReelScroller(singleReelId !== null && !reason);
-    }
-    if (config.reelInsets || document.documentElement.hasAttribute(REEL_ATTR)) {
-      layoutReel(!!config.reelInsets && !reason && REEL_PAGE.test(path));
+      var viewer = reason ? null : viewerVideo(path);
+      var onReel = !reason && REEL_PAGE.test(path);
+      reportViewing(!!viewer || onReel);
+      lockReelScroller(config.singleReel && (!!viewer || (onReel && singleReelId !== null)), viewer);
+      layoutReel(!!config.reelInsets && (!!viewer || onReel), viewer);
+      reportSheet(viewer);
     }
     var redirect = reason ? config.redirects[reason] : null;
     if (redirect) {
@@ -2144,6 +2536,13 @@ const GUARD_SOURCE = String.raw`
           setTimeout(fetchSubscriptions, 1500);
         }
         post({ type: 'ROUTE_CHANGED', path: path });
+        // The app starts over with every page; what is still open stays.
+        if (viewing) {
+          post({ type: 'REEL_VIEW', open: true });
+        }
+        if (sheetOpen) {
+          post({ type: 'SHEET', open: true });
+        }
         markSettling();
         // The app shows the full tab bar on every new page.
         compact = false;
@@ -2413,12 +2812,118 @@ const GUARD_SOURCE = String.raw`
     attempt(0);
   }
 
-  function scrollToTop() {
-    try {
-      w.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch (e) {
-      w.scrollTo(0, 0);
+  // The element that scrolls the page: the page itself, or an inner
+  // scroller that fills the screen.
+  function mainScroller() {
+    var el =
+      typeof document.elementFromPoint === 'function'
+        ? document.elementFromPoint((w.innerWidth || 0) / 2, (w.innerHeight || 0) / 2)
+        : null;
+    for (; el && el !== document.body; el = el.parentElement) {
+      if (el.clientHeight > (w.innerHeight || 0) * 0.6 && isScroller(el)) {
+        return el;
+      }
     }
+    return null;
+  }
+
+  // Tapping the tab you are on: up to the top, and there: refresh.
+  function scrollToTop() {
+    var inner = mainScroller();
+    var y = inner ? inner.scrollTop : w.scrollY || 0;
+    if (y <= 2 && canRefresh(location.pathname) && ptrState === 'idle') {
+      startRefresh();
+      return;
+    }
+    var target = inner || w;
+    try {
+      target.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (e) {
+      if (inner) {
+        inner.scrollTop = 0;
+      } else {
+        w.scrollTo(0, 0);
+      }
+    }
+  }
+
+  // The page's skeleton (no names, texts or links), to see why something
+  // is laid out wrongly. Only ever sent when the user shares it.
+  function inspect() {
+    var lines = [];
+    var round = Math.round;
+    var add = function (label, el) {
+      var r = el.getBoundingClientRect();
+      var style = w.getComputedStyle(el);
+      var marks = [];
+      for (var i = 0; i < el.attributes.length; i++) {
+        if (el.attributes[i].name.indexOf('data-focus') === 0) {
+          marks.push(el.attributes[i].name.slice(11));
+        }
+      }
+      lines.push(
+        label + el.tagName.toLowerCase() +
+          (el.getAttribute('role') ? '[' + el.getAttribute('role') + ']' : '') +
+          ' ' + round(r.left) + ',' + round(r.top) + ' ' + round(r.width) + 'x' + round(r.height) +
+          ' ' + style.position +
+          (style.overflowY !== 'visible' ? ' oy:' + style.overflowY : '') +
+          (style.scrollSnapType && style.scrollSnapType !== 'none' ? ' snap' : '') +
+          (el.scrollHeight > el.clientHeight + 4 ? ' sh:' + el.scrollHeight : '') +
+          (style.zIndex !== 'auto' ? ' z:' + style.zIndex : '') +
+          (marks.length ? ' {' + marks.join(',') + '}' : '')
+      );
+    };
+    var chain = function (title, el) {
+      lines.push('# ' + title);
+      for (var depth = 0; el && el !== document.documentElement && depth < 22; depth++) {
+        add('  ', el);
+        el = el.parentElement;
+      }
+    };
+    lines.push(
+      'v' + config.version +
+        ' path ' + (location.pathname || '/').replace(/[^/]+/g, function (part) {
+          return /^(p|tv|t|reels?|direct|inbox|stories|comments|explore|accounts|tagged|saved)$/.test(part) ? part : '…';
+        }) +
+        ' view ' + w.innerWidth + 'x' + w.innerHeight +
+        ' scroll ' + round(w.scrollY || 0) + '/' + (document.scrollingElement || document.body).scrollHeight +
+        ' reel ' + reelMode + ' viewing ' + viewing + ' sheet ' + sheetOpen
+    );
+    var videos = document.querySelectorAll('video');
+    for (var v = 0; v < videos.length && v < 2; v++) {
+      chain('video ' + (v + 1) + '/' + videos.length, videos[v]);
+    }
+    var item = videos.length ? reelItemOf(videos[0]) : null;
+    if (item) {
+      lines.push('# on the video');
+      var nodes = item.querySelectorAll('*');
+      for (var n = 0, shown = 0; n < nodes.length && shown < 45; n++) {
+        var position = w.getComputedStyle(nodes[n]).position;
+        if (position === 'absolute' || position === 'fixed' || nodes[n].tagName === 'BUTTON') {
+          add('  ', nodes[n]);
+          shown++;
+        }
+      }
+    }
+    var article = document.querySelector('article');
+    if (article) {
+      chain('article', article);
+      lines.push('# in the article');
+      var rows = article.querySelectorAll(':scope > *, :scope > * > *, :scope > * > * > *');
+      for (var a = 0; a < rows.length && a < 20; a++) {
+        add('  ', rows[a]);
+      }
+    }
+    if (typeof document.elementFromPoint === 'function') {
+      var spots = [['top', 24], ['middle', w.innerHeight / 2], ['bottom', w.innerHeight - 60]];
+      for (var p = 0; p < spots.length; p++) {
+        var hit = document.elementFromPoint(w.innerWidth / 2, spots[p][1]);
+        if (hit) {
+          chain(spots[p][0], hit);
+        }
+      }
+    }
+    post({ type: 'STRUCTURE', text: lines.join('\n').slice(0, 15000) });
   }
 
   Object.defineProperty(w, '__focusGuard', {
@@ -2427,7 +2932,8 @@ const GUARD_SOURCE = String.raw`
       leaveBlocked: leaveBlocked,
       navigate: navigate,
       search: search,
-      scrollToTop: scrollToTop
+      scrollToTop: scrollToTop,
+      inspect: inspect
     }),
     writable: false,
     configurable: false
@@ -2453,9 +2959,11 @@ const GUARD_SOURCE = String.raw`
     setTimeout(fetchSubscriptions, 1500);
   }
 
+  hookData();
   wrapHistory('pushState');
   wrapHistory('replaceState');
   w.addEventListener('popstate', safeCheck);
+  w.addEventListener('resize', safeCheck);
   w.addEventListener('click', onClick, true);
   document.addEventListener(
     'play',
@@ -2515,6 +3023,9 @@ export function navigateScript(path: string): string | null {
 
 export const LEAVE_BLOCKED_SCRIPT =
   "(function(){if(window.__focusGuard){window.__focusGuard.leaveBlocked();}else{location.replace('/');}})();true;";
+
+export const INSPECT_SCRIPT =
+  '(function(){if(window.__focusGuard){window.__focusGuard.inspect();}})();true;';
 
 export const PAUSE_MEDIA_SCRIPT =
   "(function(){var m=document.querySelectorAll('video,audio');for(var i=0;i<m.length;i++){try{m[i].pause();}catch(e){}}})();true;";

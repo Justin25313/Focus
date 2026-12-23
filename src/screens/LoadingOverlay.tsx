@@ -7,6 +7,8 @@ import {
 import { useTheme } from '../ui/theme';
 
 const FADE_OUT_MS = 180;
+/** Reels and stories load on black, like in the app: no white flash. */
+const REEL_BLACK = '#000';
 
 /**
  * Covers the WebView while Instagram loads. Appears instantly (no flash of
@@ -50,7 +52,10 @@ export function LoadingOverlay({
       pointerEvents={variant ? 'auto' : 'none'}
       style={[
         styles.overlay,
-        { backgroundColor: theme.webBackground, opacity },
+        {
+          backgroundColor: shown === 'reel' ? REEL_BLACK : theme.webBackground,
+          opacity,
+        },
       ]}
     >
       <InstagramSkeleton variant={shown} />

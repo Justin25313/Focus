@@ -13,7 +13,8 @@ export type SkeletonVariant =
   | 'profile'
   | 'post'
   | 'generic'
-  | 'videos';
+  | 'videos'
+  | 'reel';
 
 export function skeletonForRoute(kind: RouteKind): SkeletonVariant {
   switch (kind) {
@@ -40,6 +41,7 @@ export function InstagramSkeleton({ variant }: { variant: SkeletonVariant }) {
       {variant === 'post' ? <Post /> : null}
       {variant === 'generic' ? <Generic /> : null}
       {variant === 'videos' ? <Videos /> : null}
+      {variant === 'reel' ? <Reel /> : null}
     </Pulse>
   );
 }
@@ -173,6 +175,24 @@ function Videos() {
   );
 }
 
+/** A Reel: black, with its controls where they are about to appear. */
+function Reel() {
+  return (
+    <View style={styles.reel}>
+      <View style={styles.reelActions}>
+        {[0, 1, 2, 3].map(i => (
+          <View key={i} style={[styles.reelBone, styles.reelAction]} />
+        ))}
+      </View>
+      <View style={styles.reelAuthor}>
+        <View style={[styles.reelBone, styles.reelAvatar]} />
+        <View style={[styles.reelBone, styles.reelName]} />
+      </View>
+      <View style={[styles.reelBone, styles.reelCaption]} />
+    </View>
+  );
+}
+
 function Generic() {
   return (
     <View>
@@ -272,6 +292,45 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingTop: 10,
     alignItems: 'flex-start',
+  },
+  reel: {
+    flex: 1,
+    justifyContent: 'flex-end',
+    paddingHorizontal: 14,
+    paddingBottom: 116,
+    gap: 14,
+  },
+  reelBone: {
+    backgroundColor: 'rgba(255,255,255,0.14)',
+  },
+  reelActions: {
+    alignSelf: 'flex-end',
+    gap: 26,
+  },
+  reelAction: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+  },
+  reelAuthor: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  reelAvatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+  },
+  reelName: {
+    width: 120,
+    height: 13,
+    borderRadius: 6,
+  },
+  reelCaption: {
+    width: '62%',
+    height: 12,
+    borderRadius: 6,
   },
   generic: {
     paddingHorizontal: 16,

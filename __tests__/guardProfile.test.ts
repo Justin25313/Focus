@@ -76,6 +76,21 @@ describe('own profile', () => {
     });
   });
 
+  it('opens the follower list from its number', async () => {
+    await waitFor(() => document.getElementById('focus-profile-top') !== null);
+    const buttons = document.querySelectorAll<HTMLElement>(
+      '#focus-profile-top .fp-stat[role="button"]',
+    );
+    expect(Array.from(buttons).map(b => b.textContent)).toEqual([
+      '182Follower',
+      '12,3 Tsd.Gefolgt',
+    ]);
+    buttons[0].click();
+    expect(location.pathname).toBe('/focus_user/followers/');
+    history.pushState({}, '', '/focus_user/');
+    await waitFor(() => document.getElementById('focus-profile-top') !== null);
+  });
+
   it('turns the profile tabs into the app icon row', async () => {
     const row = document.createElement('div');
     row.innerHTML =

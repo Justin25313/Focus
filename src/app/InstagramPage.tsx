@@ -7,21 +7,21 @@ import React, {
   useState,
 } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { WebMessage } from '../filtering/engine/messages';
-import {
-  INSTAGRAM_SERVICE_RULES,
-  routeKindForPath,
-} from '../filtering/instagram/routes';
+import { ReelMode, WebMessage } from '../filtering/engine/messages';
+import { INSTAGRAM_SERVICE_RULES } from '../filtering/instagram/routes';
 import { GuardConfig } from '../filtering/instagram/scripts';
 import { instagramPathFromUrl } from '../filtering/engine/RouteGuard';
 import { BlockedOverlay } from '../screens/BlockedOverlay';
 import { BlockState, BrowserHandle, BrowserView } from '../screens/BrowserView';
 import { LoadingOverlay } from '../screens/LoadingOverlay';
 import { OfflineOverlay } from '../screens/OfflineOverlay';
+import { SkeletonVariant } from '../ui/skeleton/InstagramSkeleton';
 import {
-  SkeletonVariant,
-  skeletonForRoute,
-} from '../ui/skeleton/InstagramSkeleton';
+  IgView,
+  isReelPath,
+  layoutFor,
+  skeletonForPath,
+} from './instagramView';
 
 /** Longest a loading skeleton may stay up, whatever happens. */
 const LOADING_MAX_MS = 8000;
@@ -29,20 +29,13 @@ const LOADING_MAX_MS = 8000;
 const LOADING_AFTER_LOAD_MS = 1500;
 /** PAGE_READY messages this soon after a new load began are leftovers. */
 const LOADING_STALE_MS = 400;
-/** Reels (the feed viewer or a single Reel): full-screen video pages. */
-const REEL_PAGE = /^\/reels?\//i;
-
-/**
- * How a page is laid out: a normal page, a Reel filling the whole screen
- * (like the app), or – if its controls cannot be moved – a Reel between
- * status bar and tab bar.
- */
-export type PageLayout = 'page' | 'reelFull' | 'reelFit';
 
 export type InstagramPageHandle = {
   navigate: (path: string) => void;
   scrollToTop: () => void;
   pauseMedia: () => void;
+  /** Asks the page for its layout; answers with a STRUCTURE message. */
+  inspect: () => void;
   reload: () => void;
   replaceWith: (url: string) => void;
   search: (query: string, requestId: number) => void;
@@ -55,6 +48,8 @@ type Props = {
   initialUrl: string;
   guardConfig: GuardConfig;
   bottomInset: number;
+  /** Home indicator alone, for stories (no tab bar there). */
+  safeBottom: number;
   /** Reels are locked until then (after a timed window). */
   lockedUntil?: number;
   onRoute: (path: string) => void;
@@ -66,7 +61,7 @@ type Props = {
   onProcessTerminated: () => void;
   onSearch: () => void;
   onExternalLink: (url: string, userInitiated: boolean) => boolean;
-  onLayoutChange?: (layout: PageLayout) => void;
+  onViewChange: (view: IgView) => void;
 };
 
 /**
@@ -79,6 +74,7 @@ function InstagramPageImpl(
     initialUrl,
     guardConfig,
     bottomInset,
+    safeBottom,
     lockedUntil,
     onRoute,
     onMessage,
@@ -88,31 +84,33 @@ function InstagramPageImpl(
     onProcessTerminated,
     onSearch,
     onExternalLink,
-    onLayoutChange,
+    onViewChange,
   }: Props,
   ref: React.Ref<InstagramPageHandle>,
 ) {
   const browser = useRef<BrowserHandle>(null);
   const initialPath = useRef(instagramPathFromUrl(initialUrl) ?? '/').current;
   const pathRef = useRef(initialPath);
+  const [view, setView] = useState({
+    path: initialPath,
+    reel: isReelPath(initialPath),
+    sheet: false,
+  });
   // Reels fill the screen like the app; if the page cannot move its
   // controls out of the way, the Reel ends above the tab bar instead.
-  const [reelPage, setReelPage] = useState(REEL_PAGE.test(initialPath));
-  const [reelFit, setReelFit] = useState(false);
-  const layout: PageLayout = !reelPage
-    ? 'page'
-    : reelFit
-    ? 'reelFit'
-    : 'reelFull';
+  const [reel, setReel] = useState<{ mode: ReelMode; gap: number } | null>(
+    null,
+  );
+  const layout = layoutFor(view.path, view.reel, reel?.mode ?? null);
   useEffect(() => {
-    onLayoutChange?.(layout);
-  }, [layout, onLayoutChange]);
+    onViewChange({ ...view, layout });
+  }, [view, layout, onViewChange]);
   const [block, setBlock] = useState<BlockState | null>(null);
   const blockRef = useRef<BlockState | null>(null);
   blockRef.current = block;
   const [offline, setOffline] = useState(false);
   const [loading, setLoading] = useState<SkeletonVariant | null>(
-    skeletonForRoute(routeKindForPath(initialPath)),
+    skeletonForPath(initialPath),
   );
   const loadingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -155,7 +153,7 @@ function InstagramPageImpl(
       setBlock(null);
       const pathname = path.split('?')[0];
       if (pathname.toLowerCase() !== pathRef.current.toLowerCase()) {
-        showLoading(skeletonForRoute(routeKindForPath(pathname)));
+        showLoading(skeletonForPath(pathname));
       }
       browser.current?.navigate(path);
     },
@@ -168,6 +166,7 @@ function InstagramPageImpl(
       navigate,
       scrollToTop: () => browser.current?.scrollToTop(),
       pauseMedia: () => browser.current?.pauseMedia(),
+      inspect: () => browser.current?.inspect(),
       reload: () => browser.current?.reload(),
       replaceWith: url => browser.current?.replaceWith(url),
       search: (query, id) => browser.current?.search(query, id),
@@ -181,11 +180,11 @@ function InstagramPageImpl(
   const handleRoute = useCallback(
     (path: string) => {
       pathRef.current = path;
-      const reel = REEL_PAGE.test(path);
-      setReelPage(reel);
-      if (!reel) {
-        setReelFit(false);
-      }
+      setView(prev =>
+        prev.path === path
+          ? prev
+          : { path, reel: isReelPath(path), sheet: false },
+      );
       setBlock(null);
       setOffline(false);
       onRoute(path);
@@ -247,7 +246,22 @@ function InstagramPageImpl(
           onSearch();
           break;
         case 'REEL_LAYOUT':
-          setReelFit(!message.ok);
+          setReel({ mode: message.mode, gap: message.gap });
+          break;
+        case 'REEL_VIEW':
+          setView(prev =>
+            prev.reel === message.open ? prev : { ...prev, reel: message.open },
+          );
+          if (!message.open) {
+            setReel(null);
+          }
+          break;
+        case 'SHEET':
+          setView(prev =>
+            prev.sheet === message.open
+              ? prev
+              : { ...prev, sheet: message.open },
+          );
           break;
         default:
           onMessage(message);
@@ -267,48 +281,58 @@ function InstagramPageImpl(
     <View
       style={[
         styles.fill,
-        reelPage ? styles.reel : null,
-        reelFit ? { paddingBottom: bottomInset } : null,
+        layout === 'page' ? null : styles.reel,
+        layout === 'reelFit' ? { paddingBottom: bottomInset } : null,
+        layout === 'story' ? { paddingBottom: safeBottom } : null,
       ]}
     >
-      <BrowserView
-        ref={browser}
-        initialUrl={initialUrl}
-        service={INSTAGRAM_SERVICE_RULES}
-        guardConfig={guardConfig}
-        bottomInset={reelPage ? 0 : bottomInset}
-        onExternalLink={onExternalLink}
-        onRoute={handleRoute}
-        onBlocked={handleBlocked}
-        onMessage={handleMessage}
-        onLoadStart={(url, isReload) => {
-          const path = instagramPathFromUrl(url);
-          const variant = path
-            ? skeletonForRoute(routeKindForPath(path))
-            : 'generic';
-          if (isReload) {
-            // Pull to refresh: the page's own spinner first; the skeleton
-            // only if the reload takes a moment.
-            reloadTimer.current = setTimeout(() => showLoading(variant), 350);
-            return;
-          }
-          showLoading(variant);
-        }}
-        onLoadEnd={url => {
-          if (instagramPathFromUrl(url)) {
-            hideLoadingIn(LOADING_AFTER_LOAD_MS);
-          } else {
+      {/* Instagram keeps a strip free for its own tab bar; that strip
+          hangs below the screen, so the video reaches the edge. */}
+      <View
+        style={[
+          styles.fill,
+          layout === 'reelFull' && reel?.gap
+            ? { marginBottom: -reel.gap }
+            : null,
+        ]}
+      >
+        <BrowserView
+          ref={browser}
+          initialUrl={initialUrl}
+          service={INSTAGRAM_SERVICE_RULES}
+          guardConfig={guardConfig}
+          bottomInset={layout === 'page' ? bottomInset : 0}
+          onExternalLink={onExternalLink}
+          onRoute={handleRoute}
+          onBlocked={handleBlocked}
+          onMessage={handleMessage}
+          onLoadStart={(url, isReload) => {
+            const path = instagramPathFromUrl(url);
+            const variant = path ? skeletonForPath(path) : 'generic';
+            if (isReload) {
+              // Pull to refresh: the page's own spinner first; the skeleton
+              // only if the reload takes a moment.
+              reloadTimer.current = setTimeout(() => showLoading(variant), 350);
+              return;
+            }
+            showLoading(variant);
+          }}
+          onLoadEnd={url => {
+            if (instagramPathFromUrl(url)) {
+              hideLoadingIn(LOADING_AFTER_LOAD_MS);
+            } else {
+              hideLoading();
+            }
+            onLoadEnd();
+          }}
+          onLoadError={code => {
+            setOffline(true);
             hideLoading();
-          }
-          onLoadEnd();
-        }}
-        onLoadError={code => {
-          setOffline(true);
-          hideLoading();
-          onLoadError(code);
-        }}
-        onProcessTerminated={onProcessTerminated}
-      />
+            onLoadError(code);
+          }}
+          onProcessTerminated={onProcessTerminated}
+        />
+      </View>
       <LoadingOverlay variant={offline || block ? null : loading} />
       {offline && !block ? (
         <OfflineOverlay

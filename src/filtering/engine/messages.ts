@@ -52,8 +52,20 @@ export type WebMessage =
   | { type: 'SHARE'; url: string }
   /** Reddit: the communities the signed-in user has joined. */
   | { type: 'SUBSCRIPTIONS'; names: string[] }
-  /** Instagram: whether a Reel's controls could be laid out full-screen. */
-  | { type: 'REEL_LAYOUT'; ok: boolean };
+  /**
+   * Instagram: how a Reel can be shown. full – the whole screen (the page
+   * `gap` px taller than it); fit – between status bar and tab bar; page –
+   * not a viewer but an ordinary page.
+   */
+  | { type: 'REEL_LAYOUT'; mode: ReelMode; gap: number }
+  /** Instagram: a full-screen Reel is open (in a chat, the path is not). */
+  | { type: 'REEL_VIEW'; open: boolean }
+  /** Instagram: a sheet or dialog covers the bottom of the screen. */
+  | { type: 'SHEET'; open: boolean }
+  /** The page's layout without any content, for "Seitenaufbau teilen". */
+  | { type: 'STRUCTURE'; text: string };
+
+export type ReelMode = 'full' | 'fit' | 'page';
 
 const KNOWN_REASONS: ReadonlySet<string> = new Set(BLOCK_REASONS);
 const MAX_PATH = 512;
@@ -206,8 +218,25 @@ export function parseWebMessage(
         ? { type: 'SHARE', url: msg.url }
         : null;
     case 'REEL_LAYOUT':
-      return typeof msg.ok === 'boolean'
-        ? { type: 'REEL_LAYOUT', ok: msg.ok }
+      return (msg.mode === 'full' ||
+        msg.mode === 'fit' ||
+        msg.mode === 'page') &&
+        typeof msg.gap === 'number' &&
+        msg.gap >= 0 &&
+        msg.gap <= 120
+        ? { type: 'REEL_LAYOUT', mode: msg.mode, gap: msg.gap }
+        : null;
+    case 'REEL_VIEW':
+      return typeof msg.open === 'boolean'
+        ? { type: 'REEL_VIEW', open: msg.open }
+        : null;
+    case 'SHEET':
+      return typeof msg.open === 'boolean'
+        ? { type: 'SHEET', open: msg.open }
+        : null;
+    case 'STRUCTURE':
+      return typeof msg.text === 'string' && msg.text.length <= 16000
+        ? { type: 'STRUCTURE', text: msg.text }
         : null;
     case 'H_SCROLL':
       return typeof msg.active === 'boolean'

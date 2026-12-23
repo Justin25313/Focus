@@ -28,6 +28,7 @@ import { BlockReason } from '../filtering/instagram/routes';
 import {
   GuardConfig,
   LEAVE_BLOCKED_SCRIPT,
+  INSPECT_SCRIPT,
   PAUSE_MEDIA_SCRIPT,
   SCROLL_TO_TOP_SCRIPT,
   buildGuardScript,
@@ -68,6 +69,8 @@ export type BrowserHandle = {
   clearCaches: () => void;
   /** Stops video/audio, e.g. when switching to another app. */
   pauseMedia: () => void;
+  /** Instagram: answers with a STRUCTURE message. */
+  inspect: () => void;
   goBack: () => void;
 };
 
@@ -173,6 +176,7 @@ function BrowserViewImpl(
       search: (query, requestId) => inject(searchScript(query, requestId)),
       clearCaches: () => webRef.current?.clearCache(true),
       pauseMedia: () => inject(PAUSE_MEDIA_SCRIPT),
+      inspect: () => inject(INSPECT_SCRIPT),
       goBack: () => webRef.current?.goBack(),
     }),
     [inject],
@@ -325,6 +329,8 @@ function BrowserViewImpl(
       allowsInlineMediaPlayback
       mediaPlaybackRequiresUserAction={false}
       allowsLinkPreview={false}
+      // No browser bar (‹ › Fertig) above the keyboard.
+      hideKeyboardAccessoryView
       dataDetectorTypes="none"
       contentInsetAdjustmentBehavior="never"
       automaticallyAdjustContentInsets={false}

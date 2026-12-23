@@ -366,23 +366,29 @@ describe('injected guard script', () => {
       ).toBe(true);
       // Instagram's viewer moves on to the next Reel …
       history.replaceState({}, '', '/reels/BBB/');
-      expect(lastMessage()).toMatchObject({
+      expect(lastOfType('BLOCKED_ROUTE')).toMatchObject({
         type: 'BLOCKED_ROUTE',
         path: '/reels/BBB/',
         reason: 'sharedReel',
       });
       history.replaceState({}, '', '/reel/CCC/');
-      expect(lastMessage()).toMatchObject({ reason: 'sharedReel' });
+      expect(lastOfType('BLOCKED_ROUTE')).toMatchObject({
+        reason: 'sharedReel',
+      });
       // … back to the one that was sent is fine.
       history.replaceState({}, '', '/reel/AAA/');
-      expect(lastMessage()).toMatchObject({ type: 'ROUTE_CHANGED' });
+      expect(lastOfType('ROUTE_CHANGED')).toMatchObject({ path: '/reel/AAA/' });
+      expect(lastOfType('REEL_VIEW')).toEqual({
+        type: 'REEL_VIEW',
+        open: true,
+      });
       // The Reels feed itself stays blocked.
       history.pushState({}, '', '/reels/');
-      expect(lastMessage()).toMatchObject({ reason: 'reels' });
+      expect(lastOfType('BLOCKED_ROUTE')).toMatchObject({ reason: 'reels' });
       // Leaving and opening another shared Reel starts over.
       history.pushState({}, '', '/direct/t/123/');
       history.pushState({}, '', '/reel/DDD/');
-      expect(lastMessage()).toEqual({
+      expect(lastOfType('ROUTE_CHANGED')).toEqual({
         type: 'ROUTE_CHANGED',
         path: '/reel/DDD/',
       });
@@ -396,7 +402,7 @@ describe('injected guard script', () => {
       configure({ ...FOLLOWING, blockReels: false });
       history.pushState({}, '', '/reel/AAA/');
       history.replaceState({}, '', '/reels/BBB/');
-      expect(lastMessage()).toEqual({
+      expect(lastOfType('ROUTE_CHANGED')).toEqual({
         type: 'ROUTE_CHANGED',
         path: '/reels/BBB/',
       });
@@ -540,21 +546,54 @@ describe('injected guard script', () => {
       return el;
     };
 
-    it('hiding a post above you keeps the feed from jumping', async () => {
+    it('takes ads and suggestions out of the data before they are drawn', () => {
+      const feed = (nodes: unknown[]) =>
+        JSON.stringify({
+          data: {
+            xdt_api__v1__feed__timeline__connection: {
+              edges: nodes.map(node => ({ node })),
+              page_info: { has_next_page: true },
+            },
+            xdt_injected_story_units: { ad_media_items: [{ ad: 1 }] },
+          },
+        });
+      const friend = { media: { code: 'FRIEND' } };
+      const ad = { ad: { id: 1 }, media: { code: 'AD' } };
+      const strangers = { suggested_users: [{}] };
+      const suggestion = { explore_story: { media: { code: 'SUGG' } } };
+      const read = (nodes: unknown[]) =>
+        JSON.parse(
+          feed(nodes),
+        ).data.xdt_api__v1__feed__timeline__connection.edges.map(
+          (edge: { node: unknown }) => edge.node,
+        );
+
+      expect(read([friend, ad, suggestion, strangers])).toEqual([friend]);
+      expect(messagesOfType('CONTENT_HIDDEN').map(m => m.kind)).toEqual([
+        'sponsored',
+        'suggested',
+        'suggested',
+      ]);
+      expect(
+        JSON.parse(feed([friend])).data.xdt_injected_story_units.ad_media_items,
+      ).toEqual([]);
+      // An empty page would stop the feed: one suggestion stays, no ad.
+      expect(read([ad, suggestion])).toEqual([suggestion]);
+      // Everything else is parsed as always.
+      expect(JSON.parse('{"a":[1,{"ad":2}]}')).toEqual({ a: [1, { ad: 2 }] });
+    });
+
+    it('blanks a post that slipped through without changing its height', async () => {
       const ad = article('brand', 'Gesponsert');
-      // 400 px tall, scrolled past (above the top of the screen).
-      ad.getBoundingClientRect = () =>
-        ({
-          top: -600,
-          height: ad.hasAttribute('data-focus-hidden') ? 0 : 400,
-        } as DOMRect);
-      const scrollBy = jest.fn();
-      const original = window.scrollBy;
-      window.scrollBy = scrollBy as unknown as typeof window.scrollBy;
+      const scrollBy = jest.spyOn(window, 'scrollBy').mockImplementation();
       document.body.appendChild(ad);
       await waitFor(() => ad.hasAttribute('data-focus-hidden'));
-      expect(scrollBy).toHaveBeenCalledWith(0, -400);
-      window.scrollBy = original;
+      const css = document.getElementById('focus-guard-style')!.textContent!;
+      expect(css).toContain('[data-focus-hidden]{visibility:hidden!important;');
+      expect(css).not.toContain('[data-focus-hidden]{display:none');
+      // The page is never scrolled for you.
+      expect(scrollBy).not.toHaveBeenCalled();
+      scrollBy.mockRestore();
       ad.remove();
     });
 

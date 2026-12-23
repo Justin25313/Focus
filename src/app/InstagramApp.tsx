@@ -33,20 +33,16 @@ import { GuardConfig } from '../filtering/instagram/scripts';
 import { BlockedOverlay } from '../screens/BlockedOverlay';
 import { BlockState } from '../screens/BrowserView';
 import { SearchResult, SearchScreen } from '../screens/SearchScreen';
-import {
-  InstagramPage,
-  InstagramPageHandle,
-  PageLayout,
-} from './InstagramPage';
+import { InstagramPage, InstagramPageHandle } from './InstagramPage';
+import { IgTab, IgView, isDarkView, isTabRoot } from './instagramView';
 import { useTheme } from '../ui/theme';
 import { ProfileHeader } from '../screens/InstagramHeaders';
-
-export type IgTab = 'feed' | 'reels' | 'messages' | 'search' | 'profile';
 
 export const INSTAGRAM_REELS_PATH = '/reels/';
 /** Instagram's own search page: light, and a start for the search tab. */
 const SEARCH_PAGE_PATH = '/explore/search/';
 const SEARCH_TIMEOUT_MS = 6000;
+const INSPECT_TIMEOUT_MS = 2000;
 /** Other tabs load in the background once the first one is up. */
 const PRELOAD_AFTER_MS = 1200;
 const PRELOAD_STAGGER_MS = 700;
@@ -62,6 +58,8 @@ export type InstagramAppHandle = {
   /** After clearing website data: every tab starts over. */
   restartAll: () => void;
   runSearch: (query: string) => Promise<SearchResult>;
+  /** Layout of the page you were on, without content (diagnosis). */
+  inspect: () => Promise<string | null>;
 };
 
 type Props = {
@@ -74,6 +72,8 @@ type Props = {
   tabBarSpace: number;
   /** Status bar height: pages start below it, full-screen Reels do not. */
   topInset: number;
+  /** Home indicator alone, for stories (no tab bar there). */
+  safeBottom: number;
   /** Where the user was last time (restored into its tab). */
   restorePath: string | null;
   searchHistory: string[];
@@ -81,6 +81,8 @@ type Props = {
   onClearSearchHistory: () => void;
   onTabChange: (tab: IgTab) => void;
   onRoute: (tab: IgTab, path: string) => void;
+  onViewChange: (tab: IgTab, view: IgView) => void;
+  onCompactChange: (tab: IgTab, compact: boolean) => void;
   onMessage: (message: WebMessage) => void;
   onBlocked: (state: BlockState) => void;
   onLoadEnd: () => void;
@@ -129,12 +131,15 @@ function InstagramAppImpl(
     lockedUntil,
     tabBarSpace,
     topInset,
+    safeBottom,
     restorePath,
     searchHistory,
     onProfileSearched,
     onClearSearchHistory,
     onTabChange,
     onRoute,
+    onViewChange,
+    onCompactChange,
     onMessage,
     onBlocked,
     onLoadEnd,
@@ -214,9 +219,7 @@ function InstagramAppImpl(
   const [searchOverlay, setSearchOverlay] = useState(true);
   const [hScroll, setHScroll] = useState(false);
   const [timeUp, setTimeUp] = useState(false);
-  const [layouts, setLayouts] = useState<Partial<Record<IgTab, PageLayout>>>(
-    {},
-  );
+  const [views, setViews] = useState<Partial<Record<IgTab, IgView>>>({});
   const theme = useTheme();
 
   useEffect(() => {
@@ -256,11 +259,12 @@ function InstagramAppImpl(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabs, width]);
 
+  // Tapping a tab switches at once, like the app; only swiping slides.
   const goToTab = useCallback(
-    (tab: IgTab, animated = true) => {
+    (tab: IgTab) => {
       mount(tab);
       setActive(tab);
-      pager.current?.scrollTo({ x: indexOf(tab) * width, animated });
+      pager.current?.scrollTo({ x: indexOf(tab) * width, animated: false });
     },
     [indexOf, mount, width],
   );
@@ -273,6 +277,7 @@ function InstagramAppImpl(
     }
     if (wasReelsOpen.current && !reelsOpen) {
       delete initialUrls.current.reels;
+      setViews(prev => ({ ...prev, reels: undefined }));
       setMounted(prev => prev.filter(tab => tab !== 'reels'));
       if (activeRef.current === 'reels') {
         setActive(hasFeed ? 'feed' : 'messages');
@@ -365,6 +370,19 @@ function InstagramAppImpl(
     });
   }, []);
 
+  const pendingInspect = useRef<((text: string | null) => void) | null>(null);
+  const inspect = () =>
+    new Promise<string | null>(resolve => {
+      const timer = setTimeout(() => finish(null), INSPECT_TIMEOUT_MS);
+      const finish = (text: string | null) => {
+        clearTimeout(timer);
+        pendingInspect.current = null;
+        resolve(text);
+      };
+      pendingInspect.current = finish;
+      pages.current[activeRef.current]?.inspect();
+    });
+
   useImperativeHandle(ref, () => ({
     pressTab,
     openPath,
@@ -378,6 +396,7 @@ function InstagramAppImpl(
         pages.current[tab]?.replaceWith(INSTAGRAM_ORIGIN + rootOf(tab)),
       ),
     runSearch,
+    inspect,
   }));
 
   // ---- page events ---------------------------------------------------
@@ -402,6 +421,14 @@ function InstagramAppImpl(
           setHScroll(message.active);
           return;
         }
+        if (message.type === 'SCROLL_STATE') {
+          onCompactChange(tab, message.compact);
+          return;
+        }
+        if (message.type === 'STRUCTURE') {
+          pendingInspect.current?.(message.text);
+          return;
+        }
         if (message.type === 'CREATE') {
           askCreate();
           return;
@@ -419,10 +446,10 @@ function InstagramAppImpl(
       ref: (handle: InstagramPageHandle | null) => {
         pages.current[tab] = handle;
       },
-      onLayoutChange: (layout: PageLayout) =>
-        setLayouts(prev =>
-          prev[tab] === layout ? prev : { ...prev, [tab]: layout },
-        ),
+      onViewChange: (view: IgView) => {
+        setViews(prev => ({ ...prev, [tab]: view }));
+        onViewChange(tab, view);
+      },
     });
     return {
       feed: make('feed'),
@@ -431,7 +458,7 @@ function InstagramAppImpl(
       search: make('search'),
       profile: make('profile'),
     };
-  }, [goToTab, onMessage, onRoute]);
+  }, [goToTab, onCompactChange, onMessage, onRoute, onViewChange]);
 
   const onPagerEnd = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const index = Math.round(event.nativeEvent.contentOffset.x / width);
@@ -493,11 +520,16 @@ function InstagramAppImpl(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [homePath]);
 
-  // No tab swiping inside a chat (the app has no tabs there either) or
-  // while a carousel or the story tray is being swiped.
+  // Tabs can be swiped at their start, like in the app – not further in
+  // (there a swipe goes back), and not while a carousel or the story tray
+  // is being swiped.
   const inChat =
     active === 'messages' && /^\/direct\/t\//i.test(paths.messages ?? '');
-  const swipeable = visible && !inChat && !hScroll;
+  const activeView = views[active];
+  const atRoot =
+    (active === 'search' && searchOverlay) ||
+    (activeView !== undefined && isTabRoot(active, activeView, ownProfilePath));
+  const swipeable = visible && atRoot && !hScroll;
 
   return (
     <>
@@ -507,6 +539,8 @@ function InstagramAppImpl(
         pagingEnabled
         scrollEnabled={swipeable}
         bounces={false}
+        // Leaves "tap the status bar to scroll up" to the page.
+        scrollsToTop={false}
         directionalLockEnabled
         showsHorizontalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
@@ -523,11 +557,12 @@ function InstagramAppImpl(
               width,
               height: pageHeight,
               // Full-screen Reels run under the status bar, like the app.
-              paddingTop: layouts[tab] === 'reelFull' ? NO_INSET : topInset,
+              paddingTop:
+                views[tab]?.layout === 'reelFull' ? NO_INSET : topInset,
               backgroundColor:
-                (layouts[tab] ?? 'page') === 'page'
-                  ? theme.webBackground
-                  : REEL_BACKGROUND,
+                views[tab] && isDarkView(views[tab]!)
+                  ? DARK_BACKGROUND
+                  : theme.webBackground,
             }}
           >
             <View style={styles.fill}>
@@ -538,6 +573,7 @@ function InstagramAppImpl(
                   initialUrl={urlFor(tab)}
                   guardConfig={guardConfig}
                   bottomInset={tab === 'messages' && inChat ? 0 : tabBarSpace}
+                  safeBottom={safeBottom}
                   lockedUntil={lockedUntil || undefined}
                   onRoute={handlers[tab].onRoute}
                   onMessage={handlers[tab].onMessage}
@@ -547,7 +583,7 @@ function InstagramAppImpl(
                   onProcessTerminated={onProcessTerminated}
                   onSearch={handlers[tab].onSearch}
                   onExternalLink={onExternalLink}
-                  onLayoutChange={handlers[tab].onLayoutChange}
+                  onViewChange={handlers[tab].onViewChange}
                 />
               ) : null}
               {tab === 'search' && searchOverlay ? (
@@ -581,8 +617,8 @@ function InstagramAppImpl(
 
 export const InstagramApp = forwardRef(InstagramAppImpl);
 
-/** Around Reels, like the app. */
-const REEL_BACKGROUND = '#000';
+/** Around Reels and stories, like the app. */
+const DARK_BACKGROUND = '#000';
 const NO_INSET = 0;
 
 const styles = StyleSheet.create({

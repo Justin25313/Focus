@@ -425,7 +425,7 @@ function TimeWindowSection({
   return (
     <GroupedSection
       title={`${kind}-Zeitfenster`}
-      footer={`Die Zeit läuft nur, während ${kind} auf dem Bildschirm sind – woanders in der App oder bei geschlossenem Focus pausiert sie. Nicht verlängerbar, übrige Zeit verfällt um Mitternacht. Danach sind ${kind} mindestens 5 Minuten gesperrt – so lange wie das Zeitfenster.`}
+      footer={`Die Zeit läuft nur, während ${kind} auf dem Bildschirm sind – woanders in der App oder bei geschlossenem Unscroll pausiert sie. Nicht verlängerbar, übrige Zeit verfällt um Mitternacht. Danach sind ${kind} mindestens 5 Minuten gesperrt – so lange wie das Zeitfenster.`}
     >
       {status.state === 'active' ? (
         <ValueRow

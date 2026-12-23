@@ -32,11 +32,13 @@ export function StatusScreen({
   health,
   diagnostics,
   onResetDiagnostics,
+  onShareStructure,
   onBack,
 }: {
   health: FilterHealth;
   diagnostics: Diagnostics;
   onResetDiagnostics: () => void;
+  onShareStructure: () => void;
   onBack: () => void;
 }) {
   const theme = useTheme();
@@ -105,6 +107,12 @@ export function StatusScreen({
             value={String(diagnostics.webProcessRestarts)}
           />
         ) : null}
+      </GroupedSection>
+      <GroupedSection
+        title="Etwas sieht falsch aus?"
+        footer="Öffne die Stelle in Instagram, komm hierher zurück und teile den Seitenaufbau. Er enthält nur Größen und Positionen – keine Namen, Texte, Bilder oder Links. Gesendet wird nur, was du selbst teilst."
+      >
+        <ButtonRow label="Seitenaufbau teilen" onPress={onShareStructure} />
       </GroupedSection>
       <GroupedSection>
         <ButtonRow label="Diagnose zurücksetzen" onPress={onResetDiagnostics} />

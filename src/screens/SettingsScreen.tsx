@@ -42,6 +42,7 @@ type Props = {
   onLogoutApp: (id: ServiceId) => void;
   onResetSettings: () => void;
   onResetDiagnostics: () => void;
+  onShareStructure: () => void;
   usageLog: UsageLog;
   onResetUsage: () => void;
   reels: WindowStatus;
@@ -70,6 +71,7 @@ export function SettingsScreen({
   onLogoutApp,
   onResetSettings,
   onResetDiagnostics,
+  onShareStructure,
   usageLog,
   onResetUsage,
   reels,
@@ -101,7 +103,9 @@ export function SettingsScreen({
           paddingBottom: tabBarSpace(insets.bottom) + 12,
         }}
       >
-        <Text style={[styles.largeTitle, { color: theme.label }]}>Unscroll</Text>
+        <Text style={[styles.largeTitle, { color: theme.label }]}>
+          Unscroll
+        </Text>
         <Text style={[styles.intro, { color: theme.secondaryLabel }]}>
           Social ohne Sog.
         </Text>
@@ -206,7 +210,7 @@ export function SettingsScreen({
         </GroupedSection>
 
         <Text style={[styles.about, { color: theme.tertiaryLabel }]}>
-          Unscroll 0.18 · Kein Konto, keine Cloud, kein Tracking.{'\n'}
+          Unscroll 0.19 · Kein Konto, keine Cloud, kein Tracking.{'\n'}
           Deine Einstellungen bleiben auf diesem iPhone.
         </Text>
       </ScrollView>
@@ -217,6 +221,7 @@ export function SettingsScreen({
           health={health}
           diagnostics={diagnostics}
           onResetDiagnostics={onResetDiagnostics}
+          onShareStructure={onShareStructure}
           onBack={() => setPage('home')}
         />
       ) : null}

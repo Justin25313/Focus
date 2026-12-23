@@ -54,23 +54,33 @@ Werbung ausgeblendet · Suche nach `r/name`, `u/name` oder Beiträgen.
   fragen, ob die Instagram-App geöffnet werden soll (Posten geht nur dort)
 - **Gesperrt:** Reels-Feed, Profil-Reels, Explore; optional Stories und Gespeichert
 - **Geteilte Reels:** ein Reel aus dem Chat öffnet sich einzeln – weiterwischen zum nächsten
-  geht nur in einem Reels-Zeitfenster (dann zählt die Zeit)
+  geht nur in einem Reels-Zeitfenster (dann zählt die Zeit). Instagram öffnet sie im Chat als
+  Fenster, ohne dass sich die Adresse ändert; Unscroll erkennt sie deshalb am bildschirmfüllenden
+  Video
+- **Reels wie in der App:** Video von Rand zu Rand (unter Uhr und Leiste), dunkle Leiste, Laden
+  auf Schwarz
+- **Feed ohne Springen:** Werbung und Vorschläge werden aus den Daten genommen, bevor Instagram
+  sie zeichnet. Nachträglich ausblenden würde die virtuelle Liste neu rechnen und springen lassen
 - **Reels-Zeitfenster:** eigener Reels-Tab mit Countdown (siehe Zeitfenster oben)
 - **Ausgeblendet:** eindeutig markierte Werbung und Vorschläge, Reels-Einstiege, Instagrams eigene Leiste
 - **Suche:** eigene Profilsuche (Name, `@benutzername` oder Link) statt Explore
 - **Graustufen**, **Nutzungszeit** (nur lokal), **letzter Ort** nach Neustart
 - **Tabs wie in der App:** jeder Tab (Home, Reels, Nachrichten, Suche, Profil) hat eine eigene
-  Seite, die ihren Stand behält; seitlich wischen wechselt den Tab, die anderen Tabs laden im
-  Hintergrund vor – Wechseln ohne Nachladen
+  Seite, die ihren Stand behält; Antippen wechselt sofort, seitlich wischen gleitet (auf den
+  Startseiten der Tabs; weiter drin geht es mit einem Wisch vom Rand zurück), die anderen Tabs
+  laden im Hintergrund vor. Nochmal antippen: nach oben, dann neu laden
+- **Leiste macht Platz** in Chats, Stories, Kommentaren und unter Teilen-/„…“-Menüs
 - **Links zu Instagram, YouTube, X oder Reddit** öffnen in Unscroll, nie in den echten Apps –
   aber nur nach einem Tipp; Seiten, die von selbst weiterleiten, holen dich nicht heraus
 - **Pro App (gedrückt halten):** „Neu starten“ (zur Startseite, angemeldet bleiben) und
   „Abmelden“ (löscht nur die Daten dieser App)
 - **Leiste wird beim Runterscrollen etwas kleiner**, beim Hochscrollen wieder normal (alle Apps)
 - **Schnell:** Seitenwechsel ohne Neuladen, die Ladefläche geht, sobald Inhalte da sind
-- **Keine „In der App öffnen“-Hinweise:** solche Dialoge beantwortet Focus selbst mit „Nicht
+- **Keine „In der App öffnen“-Hinweise:** solche Dialoge beantwortet Unscroll selbst mit „Nicht
   jetzt“ (oder blendet sie aus), „App öffnen“-Buttons und -Leisten verschwinden; Links und
-  Weiterleitungen öffnen nie die echten Apps (Universal Links sind in Focus' WebViews aus)
+  Weiterleitungen öffnen nie die echten Apps (Universal Links sind in den WebViews aus)
+- **Seitenaufbau teilen** (Einstellungen → Filterstatus): Größen und Positionen der offenen
+  Instagram-Seite als Text, ohne Namen, Texte oder Links – um Darstellungsfehler zu finden
 - **Kein Neuladen** bei App-Wechsel, Sperren oder Kontrollzentrum; Lade-Skeletons statt Springen
 - Login direkt bei Instagram – Unscroll sieht und speichert kein Passwort
 
@@ -112,6 +122,8 @@ Voraussetzungen am Mac: Xcode, Node ≥ 22, `brew install cocoapods`.
 ```
 src/
   app/FocusApp.tsx          Shell: Tabs, Zustand, Aktionen
+  app/InstagramApp.tsx      Instagram: ein Tab = eine WebView, seitlich wischbar
+  app/instagramView.ts      Was der Rahmen über eine Seite wissen muss (Leiste, dunkel, Layout)
   controls/controls.ts      Modi und Schalter → Routen-Policy
   services/services.ts      Die Apps (Name, Beta, User-Agent)
   app/ServiceBrowser.tsx    Browser für YouTube, X, Reddit (Guard, Sperre, Laden)

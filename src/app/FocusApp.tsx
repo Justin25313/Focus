@@ -10,9 +10,11 @@ import {
   AppState,
   Linking,
   Settings,
+  Share,
   StatusBar,
   StyleSheet,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import {
   SafeAreaProvider,
@@ -78,7 +80,8 @@ import {
 } from '../services/services';
 import { GateScreen } from '../screens/GateScreen';
 import { ServiceBrowser, ServiceBrowserHandle } from './ServiceBrowser';
-import { IgTab, InstagramApp, InstagramAppHandle } from './InstagramApp';
+import { InstagramApp, InstagramAppHandle } from './InstagramApp';
+import { IgTab, IgView, hidesTabBar, isDarkView } from './instagramView';
 import { focusAppForUrl } from '../services/links';
 import {
   INSTAGRAM_ORIGIN,
@@ -291,6 +294,7 @@ function Blank() {
 function FocusShell({ initial }: { initial: Loaded }) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
+  const { height: screenHeight } = useWindowDimensions();
   const igApp = useRef<InstagramAppHandle>(null);
 
   const [settings, setSettings] = useState(initial.settings);
@@ -302,13 +306,23 @@ function FocusShell({ initial }: { initial: Loaded }) {
   );
   // Instagram: which tab is shown, and where each tab is.
   const [igTab, setIgTab] = useState<IgTab>('feed');
-  const [igPaths, setIgPaths] = useState<Partial<Record<IgTab, string>>>({});
+  const [igViews, setIgViews] = useState<Partial<Record<IgTab, IgView>>>({});
   const igTabRef = useRef(igTab);
   igTabRef.current = igTab;
   const [health, setHealth] = useState<FilterHealth>('starting');
   const [clearing, setClearing] = useState(false);
-  // Scrolling down makes the tab bar a little smaller (like the apps).
-  const [compactBar, setCompactBar] = useState(false);
+  // Scrolling down makes the tab bar a little smaller (like the apps);
+  // remembered per page, so another tab starts with the full bar.
+  const [compactPages, setCompactPages] = useState<
+    Partial<Record<IgTab | WebAppId, boolean>>
+  >({});
+  const setCompact = useCallback(
+    (page: IgTab | WebAppId, compact: boolean) =>
+      setCompactPages(prev =>
+        (prev[page] ?? false) === compact ? prev : { ...prev, [page]: compact },
+      ),
+    [],
+  );
 
   // ---- other apps ------------------------------------------------------
   const [activeService, setActiveService] = useState<ServiceId>(
@@ -377,7 +391,7 @@ function FocusShell({ initial }: { initial: Loaded }) {
   >({ youtube: [], x: [], reddit: [] });
   const onWebRoute = useMemo(() => {
     const make = (id: WebAppId) => (path: string) => {
-      setCompactBar(false);
+      setCompact(id, false);
       setWebPaths(prev => (prev[id] === path ? prev : { ...prev, [id]: path }));
       const community = id === 'reddit' ? subredditFromPath(path) : null;
       if (community) {
@@ -392,7 +406,12 @@ function FocusShell({ initial }: { initial: Loaded }) {
       }
     };
     return { youtube: make('youtube'), x: make('x'), reddit: make('reddit') };
-  }, []);
+  }, [setCompact]);
+  const onWebCompact = useMemo(() => {
+    const make = (id: WebAppId) => (compact: boolean) =>
+      setCompact(id, compact);
+    return { youtube: make('youtube'), x: make('x'), reddit: make('reddit') };
+  }, [setCompact]);
 
   // ---- pause before opening, daily limits -----------------------------
   const [gate, setGate] = useState<Gate | null>(() => {
@@ -451,13 +470,13 @@ function FocusShell({ initial }: { initial: Loaded }) {
   // ---- timed Reels and Shorts ----------------------------------------
   // A window's budget only runs while Reels (Shorts) are on screen: not
   // in Messages, not in the Focus hub, not while Focus is closed.
-  const igActivePath = igPaths[igTab] ?? '';
+  const igView = igViews[igTab];
   const reelsWindow = useTimeWindow(
     initial.reelsWindow,
     STORAGE_KEYS.reelsSession,
     inApp &&
       activeService === 'instagram' &&
-      (igTab === 'reels' || /^\/reels?\//i.test(igActivePath)),
+      (igTab === 'reels' || igView?.reel === true),
   );
   const reels = reelsWindow.status;
   const reelsOpen = reels.state === 'active' && settings.controls.blockReels;
@@ -485,8 +504,13 @@ function FocusShell({ initial }: { initial: Loaded }) {
   // Full-screen Reels: their controls go below the status bar and above
   // the tab bar.
   const reelInsets = useMemo(
-    () => ({ top: insets.top, bottom: tabBarSpace(insets.bottom) }),
-    [insets.top, insets.bottom],
+    () => ({
+      top: insets.top,
+      bottom: tabBarSpace(insets.bottom),
+      safeBottom: insets.bottom,
+      height: Math.round(screenHeight),
+    }),
+    [insets.top, insets.bottom, screenHeight],
   );
   const instagramGuardConfig = useMemo(
     () =>
@@ -582,12 +606,9 @@ function FocusShell({ initial }: { initial: Loaded }) {
 
   const handleIgRoute = useCallback(
     (tab: IgTab, path: string) => {
-      setIgPaths(prev =>
-        prev[tab] === path ? prev : { ...prev, [tab]: path },
-      );
+      setCompact(tab, false);
       // Tabs preloading in the background are not "where you were".
       if (tab === igTabRef.current) {
-        setCompactBar(false);
         rememberRoute(path);
       }
       if (routeKindForPath(path) === 'other') {
@@ -598,7 +619,13 @@ function FocusShell({ initial }: { initial: Loaded }) {
         );
       }
     },
-    [rememberRoute, updateDiagnostics],
+    [rememberRoute, setCompact, updateDiagnostics],
+  );
+
+  const handleIgView = useCallback(
+    (tab: IgTab, view: IgView) =>
+      setIgViews(prev => ({ ...prev, [tab]: view })),
+    [],
   );
 
   const handleIgBlocked = useCallback(
@@ -643,9 +670,6 @@ function FocusShell({ initial }: { initial: Loaded }) {
             }
             return message.path;
           });
-          break;
-        case 'SCROLL_STATE':
-          setCompactBar(message.compact);
           break;
         default:
           break;
@@ -737,7 +761,6 @@ function FocusShell({ initial }: { initial: Loaded }) {
         pauseMediaOf(activeService);
       }
       setActiveService(id);
-      setCompactBar(false);
       setOpened(prev => (prev.includes(id) ? prev : [...prev, id]));
       updateSettings({ lastService: id });
       // Reddit starts on Focus's own start (your communities) until you
@@ -1036,6 +1059,19 @@ function FocusShell({ initial }: { initial: Loaded }) {
     );
   }, []);
 
+  /** The layout (no content) of the Instagram page you were on. */
+  const shareStructure = useCallback(async () => {
+    const text = await igApp.current?.inspect();
+    if (!text) {
+      Alert.alert(
+        'Keine Instagram-Seite offen',
+        'Öffne zuerst die Stelle in Instagram, die nicht richtig aussieht, und komm dann hierher zurück.',
+      );
+      return;
+    }
+    Share.share({ message: text }).catch(() => {});
+  }, []);
+
   const resetDiagnostics = useCallback(() => {
     updateDiagnostics(prev => ({
       ...EMPTY_DIAGNOSTICS,
@@ -1059,16 +1095,13 @@ function FocusShell({ initial }: { initial: Loaded }) {
     );
   }
 
-  // Like Instagram's app: no tab bar inside a chat, where the composer
-  // sits at the bottom of the screen.
   const onInstagram = activeService === 'instagram';
-  // Like the apps themselves: no tab bar where a composer sits at the
-  // bottom (Instagram and X chats, writing a post on X).
+  // Like the apps themselves: no tab bar where something else sits at the
+  // bottom (Instagram chats, stories, comments and sheets; X chats and
+  // writing a post on X).
   const showTabBar = !(
     screen === 'browser' &&
-    ((onInstagram &&
-      igTab === 'messages' &&
-      /^\/direct\/t\//i.test(igPaths.messages ?? '')) ||
+    ((onInstagram && igView !== undefined && hidesTabBar(igView)) ||
       (activeService === 'x' &&
         /^\/(?:messages\/.+|compose\/)/.test(webPaths.x)))
   );
@@ -1161,18 +1194,22 @@ function FocusShell({ initial }: { initial: Loaded }) {
   };
 
   const instagramTab: TabId = screen === 'settings' ? 'focus' : igTab;
-  // Reels look like the app's: black around the video, light status bar,
-  // dark tab bar.
-  const onReel =
+  // Reels and stories look like the app's: light status bar, dark tab bar.
+  const onDark =
     onInstagram &&
     screen === 'browser' &&
     gate === null &&
-    (igTab === 'reels' || /^\/reels?\//i.test(igActivePath));
+    (igView ? isDarkView(igView) : igTab === 'reels');
+  const compactBar =
+    screen === 'browser' &&
+    !onDark &&
+    (compactPages[activeService === 'instagram' ? igTab : activeService] ??
+      false);
 
   return (
     <View style={[styles.fill, { backgroundColor: theme.webBackground }]}>
       <StatusBar
-        barStyle={theme.dark || onReel ? 'light-content' : 'dark-content'}
+        barStyle={theme.dark || onDark ? 'light-content' : 'dark-content'}
       />
 
       {/* Every app's WebView stays mounted; only the active one is shown. */}
@@ -1189,6 +1226,7 @@ function FocusShell({ initial }: { initial: Loaded }) {
         <InstagramApp
           ref={igApp}
           topInset={insets.top}
+          safeBottom={insets.bottom}
           visible={onInstagram && screen !== 'settings'}
           guardConfig={instagramGuardConfig}
           controls={settings.controls}
@@ -1202,6 +1240,8 @@ function FocusShell({ initial }: { initial: Loaded }) {
           onClearSearchHistory={clearSearchHistory}
           onTabChange={setIgTab}
           onRoute={handleIgRoute}
+          onViewChange={handleIgView}
+          onCompactChange={setCompact}
           onMessage={handleIgMessage}
           onBlocked={handleIgBlocked}
           onLoadEnd={handleIgLoadEnd}
@@ -1243,7 +1283,7 @@ function FocusShell({ initial }: { initial: Loaded }) {
               bottomInset={activeService === id && !showTabBar ? 0 : tabSpace}
               onRoute={onWebRoute[id]}
               onSearch={() => setScreen('search')}
-              onScrollState={setCompactBar}
+              onScrollState={onWebCompact[id]}
               onAppMessage={id === 'reddit' ? onRedditMessage : undefined}
               lockedUntil={id === 'youtube' ? shortsLockedUntil : 0}
               onExternalLink={onExternalLink}
@@ -1304,6 +1344,7 @@ function FocusShell({ initial }: { initial: Loaded }) {
           onLogoutApp={logoutApp}
           onResetSettings={resetSettings}
           onResetDiagnostics={resetDiagnostics}
+          onShareStructure={shareStructure}
           usageLog={usage.log}
           reels={reels}
           onStartReels={minutes => {
@@ -1335,7 +1376,7 @@ function FocusShell({ initial }: { initial: Loaded }) {
           tabs={WEB_APP_TABS[activeService]}
           active={webTab(activeService)}
           onPress={onWebTab}
-          compact={compactBar && screen === 'browser'}
+          compact={compactBar}
           countdown={
             activeService === 'youtube' && shorts.state === 'active'
               ? { tab: 'ytShorts', text: formatCountdown(shorts.remainingMs) }
@@ -1349,8 +1390,8 @@ function FocusShell({ initial }: { initial: Loaded }) {
           tabs={INSTAGRAM_TABS}
           active={instagramTab}
           onPress={onTab}
-          compact={compactBar && screen === 'browser' && !onReel}
-          dark={onReel}
+          compact={compactBar}
+          dark={onDark}
           countdown={
             reels.state === 'active'
               ? { tab: 'reels', text: formatCountdown(reels.remainingMs) }
